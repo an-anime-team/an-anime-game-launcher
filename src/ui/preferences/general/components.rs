@@ -55,7 +55,7 @@ pub enum ComponentsPageMsg {
     SelectDxvk(usize),
 
     ResetWineSelection(usize),
-    ResetDxvkSelection(usize)
+    ResetDxvkSelection(Option<usize>)
 }
 
 #[relm4::component(async, pub)]
@@ -443,26 +443,40 @@ impl SimpleAsyncComponent for ComponentsPage {
                         _ => Wine::default()
                     };
 
-                    wine = wine.with_prefix(config.game.wine.prefix);
+                    wine = wine
+                        .with_prefix(config.game.wine.prefix)
+                        .with_loader(WineLoader::Current)
+                        .with_arch(WineArch::Win64);
 
                     let dxvk_folder = config.game.dxvk.builds.join(&version.name);
 
                     std::thread::spawn(move || {
-                        if let Err(err) = Dxvk::install(&wine, dxvk_folder, InstallParams::default()) {
-                            sender.output(GeneralAppMsg::Toast {
-                                title: i18n!("dxvk-install-failed"),
-                                description: Some(err.to_string())
-                            }).unwrap();
-                        }
+                        match Dxvk::install(&wine, dxvk_folder, InstallParams::default()) {
+                            Ok(_) => {
+                                sender.input(ComponentsPageMsg::ResetDxvkSelection(Some(index)));
+                            }
+                            Err(err) => {
+                                tracing::error!("Failed to install DXVK: {err}");
 
-                        sender.input(ComponentsPageMsg::ResetDxvkSelection(index));
+                                sender.output(GeneralAppMsg::Toast {
+                                    title: i18n!("dxvk-install-failed"),
+                                    description: Some(err.to_string())
+                                }).unwrap();
+
+                                sender.input(ComponentsPageMsg::ResetDxvkSelection(None));
+                            }
+                        }
                     });
                 }
             }
 
             ComponentsPageMsg::ResetDxvkSelection(index) => {
                 self.selecting_dxvk_version = false;
-                self.selected_dxvk_version = index as u32;
+
+                match index {
+                    Some(index) => self.selected_dxvk_version = index as u32,
+                    None => sender.input(ComponentsPageMsg::UpdateDownloadedDxvk)
+                }
             }
         }
     }
