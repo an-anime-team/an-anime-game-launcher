@@ -49,6 +49,14 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+      <release version="3.19.9" date="2026-12-19">
+        <description>
+          <p>Added Bilibili environment setting</p>
+          <p>Updated Vietnamese locale</p>
+          <p>Migrated to "agl-locale" translations system</p>
+          <p>Updated fpsunlocker to support newer game version</p>
+        </description>
+      </release>
     <release version="3.19.8" date="2026-09-11">
       <description>
         <p>Added NTSync as a wine sync method (cosmetic/no-op, NTSync is used automatically on supported wine versions)</p>
