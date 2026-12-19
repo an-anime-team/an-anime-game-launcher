@@ -16,6 +16,7 @@ use tracing_subscriber::filter::*;
 pub mod move_files;
 pub mod i18n;
 pub mod background;
+pub mod game_launch;
 pub mod ui;
 
 use ui::main::*;
@@ -357,7 +358,7 @@ fn main() -> anyhow::Result<()> {
 
             match state {
                 LauncherState::Launch => {
-                    anime_launcher_sdk::genshin::game::run().expect("Failed to run the game");
+                    game_launch::run().expect("Failed to run the game");
 
                     return Ok(());
                 }
@@ -365,7 +366,7 @@ fn main() -> anyhow::Result<()> {
                 LauncherState::PredownloadAvailable {
                     ..
                 } if just_run_game => {
-                    anime_launcher_sdk::genshin::game::run().expect("Failed to run the game");
+                    game_launch::run().expect("Failed to run the game");
 
                     return Ok(());
                 }

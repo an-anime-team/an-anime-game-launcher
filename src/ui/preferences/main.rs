@@ -1,8 +1,6 @@
 use relm4::prelude::*;
 use adw::prelude::*;
 use anime_launcher_sdk::anime_game_core::genshin::prelude::*;
-use anime_launcher_sdk::config::ConfigExt;
-use anime_launcher_sdk::genshin::config::Config;
 use anime_launcher_sdk::genshin::config::schema::launcher::LauncherStyle;
 
 use crate::tr;
@@ -57,7 +55,7 @@ impl SimpleAsyncComponent for PreferencesApp {
             add = model.enhancements.widget(),
 
             connect_close_request[sender] => move |_| {
-                if let Err(err) = Config::flush() {
+                if let Err(err) = crate::game_launch::flush_config() {
                     sender.input(PreferencesAppMsg::Toast {
                         title: tr!("config-update-error"),
                         description: Some(err.to_string())

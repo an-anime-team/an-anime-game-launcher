@@ -696,7 +696,7 @@ impl SimpleComponent for App {
             },
 
             connect_close_request[sender] => move |_| {
-                if let Err(err) = Config::flush() {
+                if let Err(err) = crate::game_launch::flush_config() {
                     sender.input(AppMsg::Toast {
                         title: tr!("config-update-error"),
                         description: Some(err.to_string())

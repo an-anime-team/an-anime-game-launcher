@@ -22,7 +22,7 @@ pub fn launch(sender: ComponentSender<App>) {
     }
 
     std::thread::spawn(move || {
-        let suggest_timeout_fix = match anime_launcher_sdk::genshin::game::run() {
+        let suggest_timeout_fix = match crate::game_launch::run() {
             Ok(suggest) => suggest,
             Err(err) => {
                 tracing::error!("Failed to launch game: {err}");
