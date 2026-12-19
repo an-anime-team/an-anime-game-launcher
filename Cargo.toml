@@ -1,6 +1,6 @@
 [package]
 name = "anime-game-launcher"
-version = "3.19.8"
+version = "3.19.9"
 description = "Anime Game launcher"
 authors = [
     "Nikita Podvirnyi <krypt0nn@dawn.wine>",
