@@ -489,7 +489,7 @@ impl SimpleAsyncComponent for EnhancementsApp {
 
                     connect_selected_notify => |row| {
                         if is_ready()
-                            && row.selected() < Fps::list().len() as u32 - 1
+                            && row.selected() < Fps::list().len() as u32
                             && let Ok(mut config) = Config::get()
                         {
                             config.game.enhancements.fps_unlocker.config.fps = Fps::list()[row.selected() as usize].to_num();
