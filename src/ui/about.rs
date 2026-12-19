@@ -112,21 +112,15 @@ impl SimpleComponent for AboutDialog {
                 <p>Added</p>
 
                 <ul>
-                    <li>Added NTSync as a wine sync method (cosmetic/no-op, NTSync is used automatically on supported wine versions)</li>
-                    <li>Added command-line arguments help text</li>
-                </ul>
-
-                <p>Fixed</p>
-
-                <ul>
-                    <li>Fixed %temp% and %game% command keywords being mixed up</li>
+                    <li>Added Bilibili environment setting</li>
                 </ul>
 
                 <p>Changed</p>
 
                 <ul>
-                    <li>Improved readability of progress bar text</li>
-                    <li>Updated french locale</li>
+                    <li>Updated Vietnamese locale (by OHaiiBuzzle)</li>
+                    <li>Migrated to "agl-locale" translations system</li>
+                    <li>Updated fpsunlocker to support newer game version</li>
                 </ul>
             "#
         }
