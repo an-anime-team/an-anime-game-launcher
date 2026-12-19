@@ -6,7 +6,6 @@ authors = [
     "Nikita Podvirnyi <krypt0nn@dawn.wine>",
     "@JohnTheCoolingFan <ivan8215145640@gmail.com>"
 ]
-homepage = "https://github.com/an-anime-team/an-anime-game-launcher"
 repository = "https://github.com/an-anime-team/an-anime-game-launcher"
 license = "GPL-3.0-or-later"
 edition = "2024"
@@ -23,7 +22,7 @@ glib-build-tools = "0.22.8"
 
 [dependencies.anime-launcher-sdk]
 git = "https://github.com/an-anime-team/anime-launcher-sdk"
-tag = "1.36.12"
+tag = "1.36.13"
 features = ["all", "genshin"]
 
 # path = "../anime-launcher-sdk" # ! for dev purposes only
