@@ -1,7 +1,29 @@
-use relm4::prelude::*;
-use relm4::factory::{AsyncFactoryComponent, AsyncFactorySender, AsyncFactoryVecDeque};
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// an-anime-game-launcher
+// Copyright (C) 2021 - 2026  Nikita Podvirnyi <krypt0nn@dawn.wine>
+// Copyright (C) 2025 - 2026  @JohnTheCoolingFan <ivan8215145640@gmail.com>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+use relm4::factory::{
+    AsyncFactoryComponent, AsyncFactorySender, AsyncFactoryVecDeque
+};
+
 use gtk::prelude::*;
 use adw::prelude::*;
+
 use anime_launcher_sdk::wincompatlib::prelude::*;
 use anime_launcher_sdk::config::ConfigExt;
 use anime_launcher_sdk::genshin::config::Config;
@@ -13,9 +35,65 @@ pub mod components;
 
 use components::*;
 
-use crate::i18n::*;
 use crate::*;
+
+use crate::i18n::*;
+
 use super::main::PreferencesAppMsg;
+
+/// Game environment options exposed in the general settings
+///
+/// Order of items defines their indices in the `game-environment` combo row
+const ENVIRONMENTS: &[Environment] = &[
+    Environment::PC,
+    Environment::Android,
+    Environment::Bilibili
+];
+
+/// Labels of the `game-environment` combo row
+///
+/// Must be in the same order as `ENVIRONMENTS`
+const ENVIRONMENT_LABELS: &[&str] = &[
+    "Hoyoverse",
+    "Google Play",
+    "Bilibili"
+];
+
+/// State of the Bilibili channel server plugin
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BilibiliPluginState {
+    NotInstalled,
+
+    Downloading {
+        downloaded: u64,
+        total: u64
+    },
+
+    Installed
+}
+
+impl BilibiliPluginState {
+    /// Check if the plugin is being downloaded right now
+    #[inline]
+    fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+
+    /// Get plugin downloading progress in 0.0..=1.0 range
+    #[inline]
+    fn fraction(&self) -> f64 {
+        match self {
+            Self::Downloading { downloaded, total } if *total > 0 => {
+                *downloaded as f64 / *total as f64
+            }
+
+            // Total size is not known yet at the beginning of the download
+            Self::Downloading { .. } | Self::NotInstalled => 0.0,
+
+            Self::Installed => 1.0
+        }
+    }
+}
 
 #[derive(Debug)]
 struct VoicePackageComponent {
@@ -34,7 +112,7 @@ impl AsyncFactoryComponent for VoicePackageComponent {
 
     view! {
         root = adw::ActionRow {
-            set_title: &tr!(&self.locale.to_name().to_ascii_lowercase()),
+            set_title: &i18n!(&self.locale.to_name().to_ascii_lowercase()),
 
             add_suffix = &gtk::Button {
                 #[watch]
@@ -95,6 +173,8 @@ pub struct GeneralApp {
 
     game_diff: Option<Box<VersionDiff>>,
     style: LauncherStyle,
+    environment: Environment,
+    bilibili_plugin: BilibiliPluginState,
     use_video_background: bool,
     background_index: u8,
     languages: Vec<String>
@@ -126,6 +206,13 @@ pub enum GeneralAppMsg {
     UpdateLauncherStyle(LauncherStyle),
     SetVideoBackground(bool),
 
+    SetEnvironment(Environment),
+    InstallBilibiliPlugin,
+    UpdateBilibiliPluginState,
+    BilibiliPluginProgress(u64, u64),
+    BilibiliPluginInstalled,
+    BilibiliPluginNotInstalled,
+
     WineOpen(&'static [&'static str]),
 
     Toast {
@@ -134,7 +221,116 @@ pub enum GeneralAppMsg {
     }
 }
 
-#[relm4::component(async, pub)]
+impl GeneralApp {
+    /// Get launcher edition from the config
+    ///
+    /// Unlike `CONFIG` it always contains the up-to-date value
+    fn bilibili_plugin_edition() -> GameEdition {
+        Config::get()
+            .map(|config| config.launcher.edition)
+            .unwrap_or(CONFIG.launcher.edition)
+    }
+
+    /// Check if the Bilibili plugin can be installed for the current game edition
+    #[inline]
+    fn bilibili_plugin_installable(&self) -> bool {
+        Self::bilibili_plugin_edition() == GameEdition::China
+    }
+
+    /// Get Bilibili plugin settings row subtitle
+    fn bilibili_plugin_status(&self) -> String {
+        if !self.bilibili_plugin_installable() {
+            return i18n!("bilibili-plugin-china-only");
+        }
+
+        match self.bilibili_plugin {
+            BilibiliPluginState::Installed => i18n!("bilibili-plugin-installed"),
+            BilibiliPluginState::Downloading { .. } => i18n!("downloading"),
+            BilibiliPluginState::NotInstalled => i18n!("bilibili-plugin-description")
+        }
+    }
+
+    /// Update Bilibili plugin installation state from the game folder
+    fn update_bilibili_plugin_state(&mut self) {
+        // Don't interrupt the installation
+        if self.bilibili_plugin.is_downloading() {
+            return;
+        }
+
+        self.bilibili_plugin = match Config::get() {
+            Ok(config) => {
+                let game_path = config.game.path.for_edition(config.launcher.edition);
+
+                if anime_launcher_sdk::genshin::env_emulation::is_bilibili_plugin_installed(game_path) {
+                    BilibiliPluginState::Installed
+                }
+
+                else {
+                    BilibiliPluginState::NotInstalled
+                }
+            }
+
+            Err(_) => BilibiliPluginState::NotInstalled
+        };
+    }
+
+    /// Download and install Bilibili plugin in a separate thread
+    fn start_bilibili_plugin_install(&mut self, sender: AsyncComponentSender<Self>) {
+        if self.bilibili_plugin.is_downloading() {
+            return;
+        }
+
+        if !self.bilibili_plugin_installable() {
+            return;
+        }
+
+        let Ok(config) = Config::get()
+        else {
+            return;
+        };
+
+        let game_path = config
+            .game
+            .path
+            .for_edition(config.launcher.edition)
+            .to_path_buf();
+
+        self.bilibili_plugin = BilibiliPluginState::Downloading {
+            downloaded: 0,
+            total: 0
+        };
+
+        std::thread::spawn(move || {
+            let progress_sender = sender.clone();
+
+            let result = anime_launcher_sdk::genshin::env_emulation::install_bilibili_plugin(
+                game_path,
+                move |downloaded, total| {
+                    progress_sender.input(
+                        GeneralAppMsg::BilibiliPluginProgress(downloaded, total)
+                    );
+                }
+            );
+
+            match result {
+                Ok(()) => sender.input(GeneralAppMsg::BilibiliPluginInstalled),
+
+                Err(err) => {
+                    tracing::error!("Failed to install Bilibili plugin: {err}");
+
+                    sender.input(GeneralAppMsg::BilibiliPluginNotInstalled);
+
+                    sender.input(GeneralAppMsg::Toast {
+                        title: i18n!("downloading-failed").to_string(),
+                        description: Some(err.to_string())
+                    });
+                }
+            }
+        });
+    }
+}
+
+#[relm4::component(pub, async)]
 impl SimpleAsyncComponent for GeneralApp {
     type Init = ();
     type Input = GeneralAppMsg;
@@ -143,11 +339,11 @@ impl SimpleAsyncComponent for GeneralApp {
     view! {
         #[root]
         adw::PreferencesPage {
-            set_title: &tr!("general"),
+            set_title: &i18n!("general"),
             set_icon_name: Some("applications-system-symbolic"),
 
             add = &adw::PreferencesGroup {
-                set_title: &tr!("appearance"),
+                set_title: &i18n!("appearance"),
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
@@ -176,7 +372,7 @@ impl SimpleAsyncComponent for GeneralApp {
                         },
 
                         gtk::Label {
-                            set_text: &tr!("modern"),
+                            set_text: &i18n!("modern"),
 
                             set_margin_top: 16
                         }
@@ -203,7 +399,7 @@ impl SimpleAsyncComponent for GeneralApp {
                         },
 
                         gtk::Label {
-                            set_text: &tr!("classic"),
+                            set_text: &i18n!("classic"),
 
                             set_margin_top: 16
                         }
@@ -216,8 +412,8 @@ impl SimpleAsyncComponent for GeneralApp {
                 set_visible: model.style == LauncherStyle::Classic,
 
                 adw::ActionRow {
-                    set_title: &tr!("update-background"),
-                    set_subtitle: &tr!("update-background-description"),
+                    set_title: &i18n!("update-background"),
+                    set_subtitle: &i18n!("update-background-description"),
 
                     add_suffix = &gtk::Switch {
                         set_valign: gtk::Align::Center,
@@ -235,8 +431,8 @@ impl SimpleAsyncComponent for GeneralApp {
                 },
 
                 adw::ActionRow {
-                    set_title: &tr!("video-background"),
-                    set_subtitle: &tr!("video-background-description"),
+                    set_title: &i18n!("video-background"),
+                    set_subtitle: &i18n!("video-background-description"),
 
                     add_suffix = &gtk::Switch {
                         set_valign: gtk::Align::Center,
@@ -250,11 +446,11 @@ impl SimpleAsyncComponent for GeneralApp {
             },
 
             add = &adw::PreferencesGroup {
-                set_title: &tr!("general"),
+                set_title: &i18n!("general"),
 
                 adw::ComboRow {
-                    set_title: &tr!("launcher-language"),
-                    set_subtitle: &tr!("launcher-language-description"),
+                    set_title: &i18n!("launcher-language"),
+                    set_subtitle: &i18n!("launcher-language-description"),
 
                     set_model: Some(&gtk::StringList::new(&model.languages.iter().map(|lang| lang.as_str()).collect::<Vec<&str>>())),
 
@@ -267,24 +463,22 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     connect_selected_notify => |row| {
-                        if is_ready() {
-                            if let Ok(mut config) = Config::get() {
-                                config.launcher.language = crate::i18n::format_lang(SUPPORTED_LANGUAGES
-                                    .get(row.selected() as usize)
-                                    .unwrap_or(&SUPPORTED_LANGUAGES[0]));
+                        if is_ready() && let Ok(mut config) = Config::get() {
+                            config.launcher.language = crate::i18n::format_lang(SUPPORTED_LANGUAGES
+                                .get(row.selected() as usize)
+                                .unwrap_or(&SUPPORTED_LANGUAGES[0]));
 
-                                Config::update(config);
-                            }
+                            Config::update(config);
                         }
                     }
                 },
 
                 adw::ComboRow {
-                    set_title: &tr!("game-edition"),
+                    set_title: &i18n!("game-edition"),
 
                     set_model: Some(&gtk::StringList::new(&[
-                        &tr!("global"),
-                        &tr!("china")
+                        &i18n!("global"),
+                        &i18n!("china")
                     ])),
 
                     set_selected: GameEdition::list().iter()
@@ -299,6 +493,9 @@ impl SimpleAsyncComponent for GeneralApp {
 
                                 Config::update(config);
 
+                                // Bilibili plugin availability depends on the selected edition
+                                sender.input(GeneralAppMsg::UpdateBilibiliPluginState);
+
                                 sender.output(PreferencesAppMsg::UpdateLauncherState);
                             }
                         }
@@ -306,41 +503,26 @@ impl SimpleAsyncComponent for GeneralApp {
                 },
 
                 adw::ComboRow {
-                    set_title: &tr!("game-environment"),
-                    set_subtitle: &tr!("game-environment-description"),
+                    set_title: &i18n!("game-environment"),
+                    set_subtitle: &i18n!("game-environment-description"),
 
-                    set_model: Some(&gtk::StringList::new(&[
-                        "Hoyoverse",
-                        "Google Play"
-                    ])),
+                    set_model: Some(&gtk::StringList::new(ENVIRONMENT_LABELS)),
 
-                    set_selected: match CONFIG.launcher.environment {
-                        Environment::PC => 0,
-                        Environment::Android => 1,
+                    set_selected: ENVIRONMENTS.iter()
+                        .position(|environment| environment == &model.environment)
+                        .unwrap_or(0) as u32,
 
-                        _ => unreachable!()
-                    },
-
-                    connect_selected_notify => |row| {
-                        if is_ready() {
-                            if let Ok(mut config) = Config::get() {
-                                config.launcher.environment = match row.selected() {
-                                    0 => Environment::PC,
-                                    1 => Environment::Android,
-
-                                    _ => unreachable!()
-                                };
-
-                                Config::update(config);
-                            }
+                    connect_selected_notify[sender] => move |row| {
+                        if is_ready() && let Some(environment) = ENVIRONMENTS.get(row.selected() as usize) {
+                            sender.input(GeneralAppMsg::SetEnvironment(*environment));
                         }
                     }
                 },
 
                 #[local_ref]
                 voice_packages -> adw::ExpanderRow {
-                    set_title: &tr!("game-voiceovers"),
-                    set_subtitle: &tr!("game-voiceovers-description")
+                    set_title: &i18n!("game-voiceovers"),
+                    set_subtitle: &i18n!("game-voiceovers-description")
                 },
 
                 gtk::Box {
@@ -349,13 +531,13 @@ impl SimpleAsyncComponent for GeneralApp {
                     set_margin_top: 16,
 
                     gtk::Button {
-                        set_label: &tr!("repair-game"),
+                        set_label: &i18n!("repair-game"),
 
                         connect_clicked => GeneralAppMsg::RepairGame
                     },
 
                     gtk::Button {
-                        set_label: &tr!("remake-prefix"),
+                        set_label: &i18n!("remake-prefix"),
 
                         add_css_class: "destructive-action",
 
@@ -365,10 +547,46 @@ impl SimpleAsyncComponent for GeneralApp {
             },
 
             add = &adw::PreferencesGroup {
-                set_title: &tr!("status"),
+                #[watch]
+                set_visible: model.environment == Environment::Bilibili,
 
                 adw::ActionRow {
-                    set_title: &tr!("game-version"),
+                    set_title: &i18n!("bilibili-plugin"),
+
+                    #[watch]
+                    set_subtitle: &model.bilibili_plugin_status(),
+
+                    add_suffix = &gtk::Button {
+                        #[watch]
+                        set_visible: !model.bilibili_plugin.is_downloading(),
+
+                        #[watch]
+                        set_sensitive: model.bilibili_plugin_installable(),
+
+                        set_label: &i18n!("download"),
+                        set_valign: gtk::Align::Center,
+
+                        connect_clicked => GeneralAppMsg::InstallBilibiliPlugin
+                    },
+
+                    add_suffix = &gtk::ProgressBar {
+                        #[watch]
+                        set_visible: model.bilibili_plugin.is_downloading(),
+
+                        #[watch]
+                        set_fraction: model.bilibili_plugin.fraction(),
+
+                        set_valign: gtk::Align::Center,
+                        set_width_request: 200
+                    }
+                }
+            },
+
+            add = &adw::PreferencesGroup {
+                set_title: &i18n!("status"),
+
+                adw::ActionRow {
+                    set_title: &i18n!("game-version"),
 
                     add_suffix = &gtk::Label {
                         #[watch]
@@ -379,7 +597,7 @@ impl SimpleAsyncComponent for GeneralApp {
                                 VersionDiff::Diff { current, .. } |
                                 VersionDiff::Outdated { current, .. } => current.to_string(),
 
-                                VersionDiff::NotInstalled { .. } => tr!("game-not-installed")
+                                VersionDiff::NotInstalled { .. } => i18n!("game-not-installed")
                             }
 
                             None => String::from("?")
@@ -401,23 +619,22 @@ impl SimpleAsyncComponent for GeneralApp {
                         #[watch]
                         set_tooltip_text: Some(&match model.game_diff.as_ref() {
                             Some(diff) => match **diff {
-                                VersionDiff::Latest { .. } => String::new(),
+                                VersionDiff::Latest { .. } |
+                                VersionDiff::NotInstalled { .. } => String::new(),
 
-                                VersionDiff::Predownload { current, latest, .. } => tr!("game-predownload-available", {
-                                    "old" = current.to_string(),
-                                    "new" = latest.to_string()
+                                VersionDiff::Predownload { current, latest, .. } => i18n!("game-predownload-available", {
+                                    "old" => current.to_string(),
+                                    "new" => latest.to_string()
                                 }),
 
-                                VersionDiff::Diff { current, latest, .. } => tr!("game-update-available", {
-                                    "old" = current.to_string(),
-                                    "new" = latest.to_string()
+                                VersionDiff::Diff { current, latest, .. } => i18n!("game-update-available", {
+                                    "old" => current.to_string(),
+                                    "new" => latest.to_string()
                                 }),
 
-                                VersionDiff::Outdated { latest, ..} => tr!("game-outdated", {
-                                    "latest" = latest.to_string()
-                                }),
-
-                                VersionDiff::NotInstalled { .. } => String::new()
+                                VersionDiff::Outdated { latest, ..} => i18n!("game-outdated", {
+                                    "latest" => latest.to_string()
+                                })
                             }
 
                             None => String::new()
@@ -427,16 +644,16 @@ impl SimpleAsyncComponent for GeneralApp {
             },
 
             add = &adw::PreferencesGroup {
-                set_title: &tr!("options"),
+                set_title: &i18n!("options"),
 
                 adw::ComboRow {
-                    set_title: &tr!("launcher-behavior"),
-                    set_subtitle: &tr!("launcher-behavior-description"),
+                    set_title: &i18n!("launcher-behavior"),
+                    set_subtitle: &i18n!("launcher-behavior-description"),
 
                     set_model: Some(&gtk::StringList::new(&[
-                        &tr!("nothing"),
-                        &tr!("hide", { "form" = "verb" }),
-                        &tr!("close", { "form" = "verb" }),
+                        &i18n!("nothing"),
+                        &i18n!("hide-verb"),
+                        &i18n!("close-verb"),
                     ])),
 
                     set_selected: match CONFIG.launcher.behavior {
@@ -446,16 +663,14 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     connect_selected_notify => |row| {
-                        if is_ready() {
-                            if let Ok(mut config) = Config::get() {
-                                config.launcher.behavior = [
-                                    LauncherBehavior::Nothing,
-                                    LauncherBehavior::Hide,
-                                    LauncherBehavior::Close
-                                ][row.selected() as usize];
+                        if is_ready() && let Ok(mut config) = Config::get() {
+                            config.launcher.behavior = [
+                                LauncherBehavior::Nothing,
+                                LauncherBehavior::Hide,
+                                LauncherBehavior::Close
+                            ][row.selected() as usize];
 
-                                Config::update(config);
-                            }
+                            Config::update(config);
                         }
                     }
                 }
@@ -463,8 +678,8 @@ impl SimpleAsyncComponent for GeneralApp {
 
             add = &adw::PreferencesGroup {
                 adw::ActionRow {
-                    set_title: &tr!("components"),
-                    set_subtitle: &tr!("components-description"),
+                    set_title: &i18n!("components"),
+                    set_subtitle: &i18n!("components-description"),
 
                     add_suffix = &gtk::Image {
                         set_icon_name: Some("go-next-symbolic")
@@ -476,10 +691,10 @@ impl SimpleAsyncComponent for GeneralApp {
                 },
 
                 adw::ExpanderRow {
-                    set_title: &tr!("wine-tools"),
+                    set_title: &i18n!("wine-tools"),
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("command-line"),
+                        set_title: &i18n!("command-line"),
                         set_subtitle: "wineconsole",
 
                         set_activatable: true,
@@ -488,7 +703,7 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("registry-editor"),
+                        set_title: &i18n!("registry-editor"),
                         set_subtitle: "regedit",
 
                         set_activatable: true,
@@ -497,7 +712,7 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("explorer"),
+                        set_title: &i18n!("explorer"),
                         set_subtitle: "explorer",
 
                         set_activatable: true,
@@ -506,7 +721,7 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("task-manager"),
+                        set_title: &i18n!("task-manager"),
                         set_subtitle: "taskmgr",
 
                         set_activatable: true,
@@ -515,7 +730,7 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("configuration"),
+                        set_title: &i18n!("configuration"),
                         set_subtitle: "winecfg",
 
                         set_activatable: true,
@@ -524,7 +739,7 @@ impl SimpleAsyncComponent for GeneralApp {
                     },
 
                     add_row = &adw::ActionRow {
-                        set_title: &tr!("debugger"),
+                        set_title: &i18n!("debugger"),
                         set_subtitle: "start winedbg",
 
                         set_activatable: true,
@@ -557,13 +772,17 @@ impl SimpleAsyncComponent for GeneralApp {
 
             game_diff: None,
             style: CONFIG.launcher.style,
+            environment: CONFIG.launcher.environment,
+            bilibili_plugin: BilibiliPluginState::NotInstalled,
             use_video_background: CONFIG.launcher.video_background,
             background_index: CONFIG.launcher.background_index,
             languages: SUPPORTED_LANGUAGES
                 .iter()
-                .map(|lang| tr!(format_lang(lang).as_str()))
+                .map(|lang| i18n!(format_lang(lang).as_str()))
                 .collect()
         };
+
+        model.update_bilibili_plugin_state();
 
         for package in VoiceLocale::list() {
             model.voice_packages.guard().push_back((
@@ -595,72 +814,61 @@ impl SimpleAsyncComponent for GeneralApp {
                 self.game_diff = diff;
             }
 
-            #[allow(unused_must_use)]
             GeneralAppMsg::AddVoicePackage(index) => {
-                if let Some(package) = self.voice_packages.get(index.current_index()) {
-                    if let Ok(mut config) = Config::get() {
-                        if !config
-                            .game
-                            .voices
-                            .iter()
-                            .any(|voice| VoiceLocale::from_str(voice) == Some(package.locale))
-                        {
-                            config
-                                .game
-                                .voices
-                                .push(package.locale.to_code().to_string());
+                if let Some(package) = self.voice_packages.get(index.current_index())
+                    && let Ok(mut config) = Config::get()
+                    && !config.game.voices.iter()
+                        .any(|voice| VoiceLocale::from_str(voice) == Some(package.locale))
+                {
+                    config.game.voices.push(
+                        package.locale.to_code().to_string()
+                    );
 
-                            Config::update(config);
+                    Config::update(config);
 
-                            sender.output(PreferencesAppMsg::UpdateLauncherState);
-                        }
-                    }
+                    let _ = sender.output(PreferencesAppMsg::UpdateLauncherState);
                 }
             }
 
-            #[allow(unused_must_use)]
             GeneralAppMsg::RemoveVoicePackage(index) => {
-                if let Some(package) = self.voice_packages.guard().get_mut(index.current_index()) {
-                    if let Ok(mut config) = Config::get() {
-                        package.sensitive = false;
+                if let Some(package) = self.voice_packages.guard().get_mut(index.current_index())
+                    && let Ok(mut config) = Config::get()
+                {
+                    package.sensitive = false;
 
-                        config
-                            .game
-                            .voices
-                            .retain(|voice| VoiceLocale::from_str(voice) != Some(package.locale));
+                    config.game.voices.retain(|voice| {
+                        VoiceLocale::from_str(voice) != Some(package.locale)
+                    });
 
-                        Config::update(config.clone());
+                    Config::update(config.clone());
 
-                        let package =
-                            VoicePackage::with_locale(package.locale, config.launcher.edition)
-                                .unwrap();
-                        let game_path = config
-                            .game
-                            .path
-                            .for_edition(config.launcher.edition)
-                            .to_path_buf();
+                    let Ok(package) = VoicePackage::with_locale(package.locale, config.launcher.edition) else {
+                        return;
+                    };
 
-                        if package.is_installed_in(&game_path) {
-                            std::thread::spawn(move || {
-                                if let Err(err) = package.delete_in(game_path) {
-                                    tracing::error!(
-                                        "Failed to delete voice package: {:?}",
-                                        package.locale()
-                                    );
+                    let game_path = config.game.path.for_edition(config.launcher.edition)
+                        .to_path_buf();
 
-                                    sender.input(GeneralAppMsg::Toast {
-                                        title: tr!("voice-package-deletion-error"),
-                                        description: Some(err.to_string())
-                                    });
-                                }
+                    if package.is_installed_in(&game_path) {
+                        std::thread::spawn(move || {
+                            if let Err(err) = package.delete_in(game_path) {
+                                tracing::error!(
+                                    "Failed to delete voice package: {:?}",
+                                    package.locale()
+                                );
 
-                                sender
-                                    .input(GeneralAppMsg::SetVoicePackageSensitivity(index, true));
-                                sender.output(PreferencesAppMsg::UpdateLauncherState);
-                            });
-                        } else {
+                                sender.input(GeneralAppMsg::Toast {
+                                    title: i18n!("voice-package-deletion-error"),
+                                    description: Some(err.to_string())
+                                });
+                            }
+
                             sender.input(GeneralAppMsg::SetVoicePackageSensitivity(index, true));
-                        }
+
+                            let _ = sender.output(PreferencesAppMsg::UpdateLauncherState);
+                        });
+                    } else {
+                        sender.input(GeneralAppMsg::SetVoicePackageSensitivity(index, true));
                     }
                 }
             }
@@ -714,20 +922,21 @@ impl SimpleAsyncComponent for GeneralApp {
             },
 
             GeneralAppMsg::UpdateLauncherStyle(style) => {
-                if style == LauncherStyle::Classic && !KEEP_BACKGROUND_FILE.exists() {
-                    if let Err(err) = crate::background::download_background(
+                if style == LauncherStyle::Classic
+                    && !KEEP_BACKGROUND_FILE.exists()
+                    && let Err(err) = crate::background::download_background(
                         self.use_video_background,
                         self.background_index
-                    ) {
-                        tracing::error!("Failed to download background picture/video");
+                    )
+                {
+                    tracing::error!("Failed to download background picture/video");
 
-                        sender.input(GeneralAppMsg::Toast {
-                            title: tr!("background-downloading-failed"),
-                            description: Some(err.to_string())
-                        });
+                    sender.input(GeneralAppMsg::Toast {
+                        title: i18n!("background-downloading-failed"),
+                        description: Some(err.to_string())
+                    });
 
-                        return;
-                    }
+                    return;
                 }
 
                 if let Ok(mut config) = Config::get() {
@@ -745,20 +954,19 @@ impl SimpleAsyncComponent for GeneralApp {
                 if self.style == LauncherStyle::Classic
                     && !KEEP_BACKGROUND_FILE.exists()
                     && use_video
-                {
-                    if let Err(err) = crate::background::download_background(
+                    && let Err(err) = crate::background::download_background(
                         self.use_video_background,
                         self.background_index
-                    ) {
-                        tracing::error!("Failed to download background picture/video");
+                    )
+                {
+                    tracing::error!("Failed to download background picture/video");
 
-                        sender.input(GeneralAppMsg::Toast {
-                            title: tr!("background-downloading-failed"),
-                            description: Some(err.to_string())
-                        });
+                    sender.input(GeneralAppMsg::Toast {
+                        title: i18n!("background-downloading-failed"),
+                        description: Some(err.to_string())
+                    });
 
-                        return;
-                    }
+                    return;
                 }
 
                 if let Ok(mut config) = Config::get() {
@@ -770,6 +978,49 @@ impl SimpleAsyncComponent for GeneralApp {
                 self.use_video_background = use_video;
 
                 let _ = sender.output(Self::Output::SetVideoBackground(use_video));
+            }
+
+            GeneralAppMsg::SetEnvironment(environment) => {
+                if let Ok(mut config) = Config::get() {
+                    config.launcher.environment = environment;
+
+                    Config::update(config);
+                }
+
+                self.environment = environment;
+
+                self.update_bilibili_plugin_state();
+
+                // Bilibili plugin is required for the game to actually connect
+                // to the Bilibili channel server, so we're installing it right away
+                if environment == Environment::Bilibili
+                    && self.bilibili_plugin == BilibiliPluginState::NotInstalled
+                {
+                    self.start_bilibili_plugin_install(sender);
+                }
+            }
+
+            GeneralAppMsg::InstallBilibiliPlugin => {
+                self.start_bilibili_plugin_install(sender);
+            }
+
+            GeneralAppMsg::UpdateBilibiliPluginState => {
+                self.update_bilibili_plugin_state();
+            }
+
+            GeneralAppMsg::BilibiliPluginProgress(downloaded, total) => {
+                self.bilibili_plugin = BilibiliPluginState::Downloading {
+                    downloaded,
+                    total
+                };
+            }
+
+            GeneralAppMsg::BilibiliPluginInstalled => {
+                self.bilibili_plugin = BilibiliPluginState::Installed;
+            }
+
+            GeneralAppMsg::BilibiliPluginNotInstalled => {
+                self.bilibili_plugin = BilibiliPluginState::NotInstalled;
             }
 
             GeneralAppMsg::WineOpen(executable) => {
@@ -788,7 +1039,7 @@ impl SimpleAsyncComponent for GeneralApp {
 
                     if let Err(err) = result {
                         sender.input(GeneralAppMsg::Toast {
-                            title: tr!("wine-run-error", { "executable" = executable.join(" ") }),
+                            title: i18n!("wine-run-error", { "executable" => executable.join(" ") }).to_string(),
                             description: Some(err.to_string())
                         });
 

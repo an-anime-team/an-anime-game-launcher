@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added Bilibili environment setting
+
+### Changed
+
+- Updated Vietnamese locale (by OHaiiBuzzle)
+- Migrated to `agl-locale` translations system
+- Updated fpsunlocker to support newer game version
+
 ## [3.19.8] - 2026-09-11
 
 ### Added
