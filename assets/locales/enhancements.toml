@@ -1078,3 +1078,7 @@ uk = "Wayland is not available. If using Flatpak, make sure the app can access t
 vi = "Wayland không khả dụng. Nếu bạn sử dụng Flatpak, hãy cấp quyền Wayland socket bằng Flatseal."
 zh-cn = "Wayland is not available. If using Flatpak, make sure the app can access the Wayland socket from Flatseal."
 zh-tw = "Wayland is not available. If using Flatpak, make sure the app can access the Wayland socket from Flatseal."
+
+[ntsync-unavailable]
+en = "NTSync is unavailable, check whether the ntsync kernel module is loaded"
+ru = "NTSync недоступен, проверьте что модуль ядра ntsync загружен"
